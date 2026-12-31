@@ -6,11 +6,11 @@ import argparse
 import asyncio
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import secrets
+import random
 import sys
 import time
 from typing import Deque, Set
@@ -18,7 +18,13 @@ from typing import Deque, Set
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, functions
 from telethon.errors import FloodWaitError, RPCError
-from telethon.tl.types import Message
+from telethon.tl.types import (
+    Message,
+    MessageMediaDocument,
+    MessageMediaPhoto,
+    PeerChannel,
+    UpdateNewChannelMessage,
+)
 
 from filters import FilterConfig, evaluate_post
 
@@ -175,12 +181,13 @@ class StateStore:
 
 
 def has_image_media(message: Message) -> bool:
-    """Postda rasm (photo yoki image/* hujjat) borligini tekshiradi."""
-    if message.photo is not None:
+    """Postda rasm (photo yoki image/* hujjat) borligini bir marta media tekshirib aniqlaydi."""
+    media = message.media
+    if isinstance(media, MessageMediaPhoto):
         return True
-    doc = message.document
-    if doc is not None and getattr(doc, "mime_type", "").startswith("image/"):
-        return True
+    if isinstance(media, MessageMediaDocument):
+        doc = media.document
+        return doc is not None and getattr(doc, "mime_type", "").startswith("image/")
     return False
 
 
@@ -229,11 +236,22 @@ async def fast_forward(
             from_peer=channel_peer,
             id=[message_id],
             to_peer=admin_peer,
-            random_id=[secrets.randbits(63)],
+            random_id=[random.getrandbits(63)],
         )
     )
     if extra_text:
         await client.send_message(admin_peer, extra_text)
+
+
+def _format_lag(msg_date: datetime | None, received_utc: datetime) -> str:
+    if msg_date is None:
+        return ""
+    if msg_date.tzinfo is None:
+        msg_date = msg_date.replace(tzinfo=timezone.utc)
+    lag_ms = (received_utc - msg_date).total_seconds() * 1000
+    if -5000 <= lag_ms <= 60000:
+        return f" | kelish≈{lag_ms:.0f} ms"
+    return ""
 
 
 async def run_bot(check_last: int | None) -> None:
@@ -244,11 +262,14 @@ async def run_bot(check_last: int | None) -> None:
         config.session_name,
         config.api_id,
         config.api_hash,
+        use_ipv6=False,
         auto_reconnect=True,
         connection_retries=-1,
         retry_delay=1,
+        sequential_updates=False,
+        flood_sleep_threshold=0,
     )
-    client.flood_sleep_threshold = 60
+    client.parse_mode = None
 
     await client.start()
     me = await client.get_me()
@@ -257,6 +278,7 @@ async def run_bot(check_last: int | None) -> None:
     # Tezlik uchun kanal va admin peerlarini oldindan keshlab olamiz
     channel_entity = await client.get_entity(config.channel_username)
     channel_peer = await client.get_input_entity(channel_entity)
+    channel_id = channel_entity.id
 
     if getattr(channel_entity, "left", False):
         _log(
@@ -274,62 +296,88 @@ async def run_bot(check_last: int | None) -> None:
     admin_entity = await client.get_entity(config.admin_username)
     admin_peer = await client.get_input_entity(admin_entity)
 
+    try:
+        import cryptg  # noqa: F401
+        crypto_mode = "cryptg (tez)"
+    except ImportError:
+        crypto_mode = "oddiy Python"
+
     _log(
-        f"Tayyor! Kanal: @{config.channel_username} -> Admin: @{config.admin_username} | "
-        f"DRY_RUN={config.dry_run} | MAX_PRICE_UZS={config.filter_config.max_price_uzs or 'cheklovsiz'} | "
-        f"EXTRA_TEXT={'bor' if config.extra_text else 'yoq'}"
+        f"Tayyor [RAW FAST]! Kanal: @{config.channel_username} (id={channel_id}) -> "
+        f"Admin: @{config.admin_username} | DRY_RUN={config.dry_run} | "
+        f"MAX_PRICE_UZS={config.filter_config.max_price_uzs or 'cheklovsiz'} | "
+        f"EXTRA_TEXT={'bor' if config.extra_text else 'yoq'} | shifrlash={crypto_mode}"
     )
     _log("Yangi skin postlar kutilmoqda... (to'xtatish uchun Ctrl+C)")
 
-    @client.on(events.NewMessage(chats=[channel_entity]))
-    async def on_new_post(event: events.NewMessage.Event) -> None:
+    in_flight: Set[int] = set()
+    in_flight_groups: Set[int] = set()
+
+    @client.on(events.Raw(UpdateNewChannelMessage))
+    async def on_raw_channel_message(update: UpdateNewChannelMessage) -> None:
+        msg = update.message
+        if not isinstance(msg, Message):
+            return
+        peer = msg.peer_id
+        if not isinstance(peer, PeerChannel) or peer.channel_id != channel_id:
+            return
+
         t0 = time.perf_counter()
-        msg = event.message
-        if msg is None:
-            return
-
+        received_utc = datetime.now(timezone.utc)
+        msg_id = msg.id
         grouped_id = msg.grouped_id
-        if state.seen(msg.id, grouped_id):
+
+        if msg_id in in_flight or state.seen(msg_id, grouped_id):
+            return
+        if grouped_id is not None and grouped_id in in_flight_groups:
             return
 
-        text = msg.raw_text or ""
+        text = msg.message or ""
         photo = has_image_media(msg)
         result = evaluate_post(text, photo, config.filter_config)
 
         if not result.matched:
             _log(
-                f"[O'TKAZILDI] id={msg.id} | {result.reason} | "
+                f"[O'TKAZILDI] id={msg_id} | {result.reason} | "
                 f"matn=\"{_short_preview(text)}\""
             )
             return
 
         if config.dry_run:
-            state.mark(msg.id, grouped_id)
+            state.mark(msg_id, grouped_id)
             _log(
-                f"[DRY_RUN - YUBORILMADI] id={msg.id} | {result.reason} | "
-                f"matn=\"{_short_preview(text)}\""
+                f"[DRY_RUN - YUBORILMADI] id={msg_id} | {result.reason}"
+                f"{_format_lag(msg.date, received_utc)} | matn=\"{_short_preview(text)}\""
             )
             return
 
+        in_flight.add(msg_id)
+        if grouped_id is not None:
+            in_flight_groups.add(grouped_id)
         try:
-            await fast_forward(client, channel_peer, admin_peer, msg.id, config.extra_text)
+            await fast_forward(client, channel_peer, admin_peer, msg_id, config.extra_text)
             elapsed_ms = (time.perf_counter() - t0) * 1000
-            state.mark(msg.id, grouped_id)
             _log(
-                f"[FORWARD QILINDI] id={msg.id} | {elapsed_ms:.1f} ms | "
-                f"{result.reason} | matn=\"{_short_preview(text)}\""
+                f"[FORWARD QILINDI] id={msg_id} | forward={elapsed_ms:.1f} ms"
+                f"{_format_lag(msg.date, received_utc)} | {result.reason} | "
+                f"matn=\"{_short_preview(text)}\""
             )
+            state.mark(msg_id, grouped_id)
         except FloodWaitError as exc:
-            _log(f"[FLOOD WAIT] id={msg.id} | Telegram {exc.seconds} soniya kutishni so'radi.")
+            _log(f"[FLOOD WAIT] id={msg_id} | Telegram {exc.seconds} soniya kutishni so'radi.")
             await asyncio.sleep(exc.seconds)
             try:
-                await fast_forward(client, channel_peer, admin_peer, msg.id, config.extra_text)
-                state.mark(msg.id, grouped_id)
-                _log(f"[FORWARD QILINDI - RETRY] id={msg.id} | {result.reason}")
+                await fast_forward(client, channel_peer, admin_peer, msg_id, config.extra_text)
+                state.mark(msg_id, grouped_id)
+                _log(f"[FORWARD QILINDI - RETRY] id={msg_id} | {result.reason}")
             except RPCError as retry_exc:
-                _log(f"[XATO] id={msg.id} qayta urinishda xato: {retry_exc}")
+                _log(f"[XATO] id={msg_id} qayta urinishda xato: {retry_exc}")
         except RPCError as exc:
-            _log(f"[XATO] id={msg.id} forward qilib bo'lmadi: {exc}")
+            _log(f"[XATO] id={msg_id} forward qilib bo'lmadi: {exc}")
+        finally:
+            in_flight.discard(msg_id)
+            if grouped_id is not None:
+                in_flight_groups.discard(grouped_id)
 
     try:
         await client.run_until_disconnected()
