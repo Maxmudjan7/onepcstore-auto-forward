@@ -1,10 +1,10 @@
-"""OnePcStore skin postlarini aniqlash va narxini ajratib olish filtrlari."""
+"""OnePcStore aksiya/skin postlarini aniqlash, narx va maqsad profilni ajratib olish filtrlari."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Optional
+from typing import Iterable, Optional
 
 # Misollar:
 #   "Narx: 2.000 uzs"
@@ -21,6 +21,27 @@ PRICE_RE = re.compile(
     r"(?P<cur>uzs|so['’‘`]?m|som|sum|rub|₽|\$|usd)?"
     r")",
     re.IGNORECASE,
+)
+
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_]{3,31})\b")
+TME_LINK_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/"
+    r"(?P<name>[A-Za-z][A-Za-z0-9_]{3,31})"
+    r"(?P<rest>/[^\s]*)?"
+    r"(?P<query>\?[^\s]*)?",
+    re.IGNORECASE,
+)
+
+RESERVED_TME_PATHS = frozenset({
+    "joinchat", "addstickers", "addemoji", "addtheme", "addlist",
+    "share", "boost", "proxy", "socks", "login", "confirmphone",
+    "setlanguage", "giftcode", "contact", "stickers",
+})
+
+TARGET_LINE_HINTS = (
+    "profil", "lichka", "murojaat", "yozing", "yozish", "yozib",
+    "bog'lanish", "boglanish", "egasi", "owner", "seller", "contact",
+    "javob", "admin", "dm",
 )
 
 UZS_CURRENCIES = {"uzs", "so'm", "so’m", "so‘m", "so`m", "som", "sum"}
@@ -51,6 +72,20 @@ class FilterResult:
     price: Optional[PriceInfo] = None
 
 
+@dataclass(frozen=True)
+class TargetProfile:
+    """Post tagidan ajratib olingan profil ('username' yoki 'user_id')."""
+
+    kind: str  # "username" | "user_id"
+    value: str | int
+    source: str = "text"
+
+    def label(self) -> str:
+        if self.kind == "username":
+            return f"@{self.value}"
+        return f"id:{self.value}"
+
+
 def _normalize_number(raw_num: str, multiplier: Optional[str]) -> Optional[int]:
     """'2.000', '15 000', '1,500,000' kabi narxlarni butun songa o'giradi."""
     cleaned = raw_num.strip()
@@ -59,7 +94,6 @@ def _normalize_number(raw_num: str, multiplier: Optional[str]) -> Optional[int]:
 
     mult = (multiplier or "").lower()
     if mult in {"k", "к", "ming"}:
-        # "1.5k" yoki "15k" holatlari
         numeric = cleaned.replace(" ", "").replace(",", ".")
         try:
             return int(round(float(numeric) * 1000))
@@ -105,12 +139,109 @@ def parse_price(text: str) -> Optional[PriceInfo]:
     return PriceInfo(amount=amount, currency=currency, raw=match.group(0).strip())
 
 
+def _line_context(text: str, pos: int) -> str:
+    start = text.rfind("\n", 0, pos)
+    end = text.find("\n", pos)
+    if start == -1:
+        start = 0
+    else:
+        start += 1
+    if end == -1:
+        end = len(text)
+    return text[start:end].lower()
+
+
+def _is_valid_tme_username(match: re.Match[str], ignored: set[str]) -> Optional[str]:
+    rest = match.group("rest") or ""
+    query = match.group("query") or ""
+    # Kanal post linklari (t.me/kanal/123) va bot start linklarini o'tkazib yuboramiz
+    if rest and rest != "/":
+        return None
+    if query:
+        return None
+    name = match.group("name").lower()
+    if name in RESERVED_TME_PATHS or name in ignored:
+        return None
+    return match.group("name")
+
+
+def extract_target_profiles(
+    text: str,
+    ignored_usernames: Iterable[str] = (),
+    hidden_urls: Iterable[tuple[int, str]] = (),
+    mention_user_ids: Iterable[tuple[int, int]] = (),
+) -> list[TargetProfile]:
+    """Post ichidan (e'tiborsiz qoldirilganlardan tashqari) maqsad profillarni ustuvorlik tartibida qaytaradi.
+
+    Tartib:
+      4 - Matnda kontakt kalit so'zi bor qatordagi @username / t.me/username (eng pastdagi birinchi)
+      3 - Matndagi boshqa @username / t.me/username (eng pastdagi birinchi)
+      2 - Yashirin user ID mention (MessageEntityMentionName)
+      1 - Yashirin link (MessageEntityTextUrl) dagi t.me/username (bot bo'lmagan)
+    """
+    ignored = {u.strip().lstrip("@").lower() for u in ignored_usernames if u and u.strip()}
+    body = text or ""
+
+    # (tier, offset, TargetProfile)
+    scored: list[tuple[int, int, TargetProfile]] = []
+
+    for m in MENTION_RE.finditer(body):
+        username = m.group(1)
+        low = username.lower()
+        if low in ignored:
+            continue
+        line = _line_context(body, m.start())
+        tier = 4 if ("|" not in line and any(h in line for h in TARGET_LINE_HINTS)) else 3
+        scored.append((tier, m.start(), TargetProfile("username", username, source="mention")))
+
+    for m in TME_LINK_RE.finditer(body):
+        username = _is_valid_tme_username(m, ignored)
+        if not username:
+            continue
+        line = _line_context(body, m.start())
+        tier = 4 if ("|" not in line and any(h in line for h in TARGET_LINE_HINTS)) else 3
+        scored.append((tier, m.start(), TargetProfile("username", username, source="url")))
+
+    for offset, uid in mention_user_ids:
+        if isinstance(uid, int) and uid > 0:
+            scored.append((2, offset, TargetProfile("user_id", uid, source="mention_id")))
+
+    for offset, url in hidden_urls:
+        if not url:
+            continue
+        url_str = url.strip()
+        if url_str.lower().startswith("tg://user?id="):
+            raw_id = url_str.split("id=", 1)[1].split("&", 1)[0]
+            if raw_id.isdigit() and int(raw_id) > 0:
+                scored.append((2, offset, TargetProfile("user_id", int(raw_id), source="tg_user")))
+            continue
+        m = TME_LINK_RE.fullmatch(url_str)
+        if not m:
+            continue
+        username = _is_valid_tme_username(m, ignored)
+        if not username or username.lower().endswith("bot"):
+            continue
+        scored.append((1, offset, TargetProfile("username", username, source="hidden_url")))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    result: list[TargetProfile] = []
+    seen: set[tuple[str, str]] = set()
+    for _, _, target in scored:
+        key = (target.kind, str(target.value).lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(target)
+    return result
+
+
 def evaluate_post(
     text: str,
     has_photo: bool,
     config: FilterConfig,
 ) -> FilterResult:
-    """Post adminga forward qilinishi kerakmi yoki yo'qligini tekshiradi."""
+    """Post aksiya/skin postiga mos keladimi yoki yo'qligini tekshiradi."""
     if config.require_photo and not has_photo:
         return FilterResult(False, "rasm yo'q (REQUIRE_PHOTO=true)")
 

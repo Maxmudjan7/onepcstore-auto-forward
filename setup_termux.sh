@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 echo "========================================"
-echo " OnePcStore Auto-Forward o'rnatish"
+echo " OnePcStore Dynamic Forward o'rnatish"
 echo "========================================"
 
 if command -v pkg >/dev/null 2>&1; then
@@ -56,12 +56,12 @@ if [ "$WRITE_ENV" = true ]; then
     done
 
     read -r -p "Maksimal narx UZS (Enter = cheklovsiz, masalan 10000): " MAX_PRICE_UZS || true
-    MAX_PRICE_UZS="$(printf '%s' "${MAX_PRICE_UZS:-0}" | tr -d '[:space:]_.')"
+    MAX_PRICE_UZS="$(printf '%s' "${MAX_PRICE_UZS:-0}" | tr -d '[:space:]_.,')"
     if ! [[ "$MAX_PRICE_UZS" =~ ^[0-9]+$ ]]; then
         MAX_PRICE_UZS="0"
     fi
 
-    read -r -p "Forward ketidan qo'shimcha xabar (Enter = bo'sh, masalan Olaman): " EXTRA_TEXT || true
+    read -r -p "Forward ketidan qo'shimcha xabar (Enter = bo'sh): " EXTRA_TEXT || true
     EXTRA_TEXT="$(printf '%s' "${EXTRA_TEXT:-}" | tr -d '\r\n')"
 
     {
@@ -69,14 +69,15 @@ if [ "$WRITE_ENV" = true ]; then
         printf 'API_HASH=%s\n' "$API_HASH"
         printf 'SESSION_NAME=onepcstore_session\n'
         printf 'CHANNEL_USERNAME=OnePcStore\n'
-        printf 'ADMIN_USERNAME=onestore_admin\n'
+        printf 'IGNORED_USERNAMES=onepcstore,onestore_admin\n'
         printf 'REQUIRE_PHOTO=true\n'
         printf 'REQUIRE_PRICE=true\n'
-        printf 'REQUIRE_ADMIN_MENTION=false\n'
         printf 'EXCLUDE_KEYWORDS=sotildi,sold,sotilgan,yopildi\n'
         printf 'REQUIRED_KEYWORDS=\n'
         printf 'MAX_PRICE_UZS=%s\n' "$MAX_PRICE_UZS"
         printf 'EXTRA_TEXT=%s\n' "$EXTRA_TEXT"
+        printf 'SOUND_ALERT=true\n'
+        printf 'TERMUX_ALERT=true\n'
         printf 'DRY_RUN=false\n'
     } > .env
     chmod 600 .env
@@ -84,7 +85,7 @@ if [ "$WRITE_ENV" = true ]; then
 fi
 
 echo ""
-echo "[4/4] Xavfsiz tekshiruv (adminga HECH NARSA yubormaydi)..."
+echo "[4/4] Xavfsiz tekshiruv (hech kimga HECH NARSA yubormaydi)..."
 echo "Birinchi marta telefon raqam (+998...), Telegram kod va (bo'lsa) 2FA parol so'raydi."
 "$PY_CMD" bot.py --check-last 10
 

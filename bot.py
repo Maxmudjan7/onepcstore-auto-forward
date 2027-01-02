@@ -1,4 +1,4 @@
-"""OnePcStore kanalidagi yangi skin postlarini @onestore_admin ga tezkor forward qiluvchi Telegram userbot."""
+"""OnePcStore aksiya/skin postlarini post tagidagi profilga tezkor forward qiluvchi Telegram userbot."""
 
 from __future__ import annotations
 
@@ -11,22 +11,26 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 import sys
 import time
-from typing import Deque, Set
+from typing import Deque, Dict, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, functions
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import FloodWaitError, RPCError, UsernameInvalidError, UsernameNotOccupiedError
 from telethon.tl.types import (
     Message,
+    MessageEntityMentionName,
+    MessageEntityTextUrl,
     MessageMediaDocument,
     MessageMediaPhoto,
     PeerChannel,
     UpdateNewChannelMessage,
+    User,
 )
 
-from filters import FilterConfig, evaluate_post
+from filters import FilterConfig, TargetProfile, evaluate_post, extract_target_profiles
 
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "state.json"
@@ -39,9 +43,11 @@ class AppConfig:
     api_hash: str
     session_name: str
     channel_username: str
-    admin_username: str
+    ignored_usernames: frozenset[str]
     extra_text: str
     dry_run: bool
+    sound_alert: bool
+    termux_alert: bool
     filter_config: FilterConfig
 
 
@@ -63,6 +69,15 @@ def _parse_keywords(value: str | None, default: tuple[str, ...]) -> tuple[str, .
     return tuple(parts)
 
 
+def _clean_username(raw: str) -> str:
+    value = raw.strip().lstrip("@")
+    if value.startswith("https://t.me/") or value.startswith("http://t.me/"):
+        value = value.split("t.me/", 1)[1].split("/", 1)[0]
+    elif value.startswith("t.me/"):
+        value = value.split("t.me/", 1)[1].split("/", 1)[0]
+    return value.split("?", 1)[0].strip().lower()
+
+
 def load_config() -> AppConfig:
     load_dotenv(BASE_DIR / ".env")
 
@@ -74,22 +89,33 @@ def load_config() -> AppConfig:
     if not api_hash or api_hash == "your_api_hash_here":
         raise ValueError("API_HASH noto'g'ri yoki .env faylida ko'rsatilmagan (my.telegram.org dan oling).")
 
-    channel_username = os.getenv("CHANNEL_USERNAME", "OnePcStore").strip().lstrip("@")
-    if channel_username.startswith("https://t.me/") or channel_username.startswith("http://t.me/"):
-        channel_username = channel_username.split("t.me/", 1)[1].split("/", 1)[0]
-    elif channel_username.startswith("t.me/"):
-        channel_username = channel_username.split("t.me/", 1)[1].split("/", 1)[0]
-
-    admin_username = os.getenv("ADMIN_USERNAME", "onestore_admin").strip().lstrip("@")
+    channel_username = _clean_username(os.getenv("CHANNEL_USERNAME", "OnePcStore"))
+    admin_username = _clean_username(os.getenv("ADMIN_USERNAME", "onestore_admin"))
     session_name = os.getenv("SESSION_NAME", "onepcstore_session").strip() or "onepcstore_session"
 
-    raw_max_price = os.getenv("MAX_PRICE_UZS", "0").strip().replace(" ", "").replace("_", "").replace(".", "")
+    raw_ignored = os.getenv("IGNORED_USERNAMES", "onepcstore,onestore_admin")
+    ignored_set = {_clean_username(item) for item in raw_ignored.split(",") if item.strip()}
+    # Kanalning o'zi va eski admin profiliga HECH QACHON yubormaslik uchun doim ro'yxatga qo'shamiz
+    if channel_username:
+        ignored_set.add(channel_username)
+    if admin_username:
+        ignored_set.add(admin_username)
+    ignored_set.discard("")
+
+    raw_max_price = (
+        os.getenv("MAX_PRICE_UZS", "0")
+        .strip()
+        .replace(" ", "")
+        .replace("_", "")
+        .replace(".", "")
+        .replace(",", "")
+    )
     max_price_uzs = int(raw_max_price) if raw_max_price.isdigit() else 0
 
     filter_config = FilterConfig(
         require_photo=_parse_bool(os.getenv("REQUIRE_PHOTO"), True),
         require_price=_parse_bool(os.getenv("REQUIRE_PRICE"), True),
-        require_admin_mention=_parse_bool(os.getenv("REQUIRE_ADMIN_MENTION"), False),
+        require_admin_mention=False,
         admin_username=admin_username,
         exclude_keywords=_parse_keywords(
             os.getenv("EXCLUDE_KEYWORDS"),
@@ -104,9 +130,11 @@ def load_config() -> AppConfig:
         api_hash=api_hash,
         session_name=str(BASE_DIR / session_name),
         channel_username=channel_username,
-        admin_username=admin_username,
+        ignored_usernames=frozenset(ignored_set),
         extra_text=os.getenv("EXTRA_TEXT", "").strip(),
         dry_run=_parse_bool(os.getenv("DRY_RUN"), False),
+        sound_alert=_parse_bool(os.getenv("SOUND_ALERT"), True),
+        termux_alert=_parse_bool(os.getenv("TERMUX_ALERT"), True),
         filter_config=filter_config,
     )
 
@@ -191,11 +219,117 @@ def has_image_media(message: Message) -> bool:
     return False
 
 
+def extract_targets_from_message(
+    message: Message,
+    ignored_usernames: frozenset[str],
+) -> list[TargetProfile]:
+    """Telegram xabarining matni va entities qismidan maqsad profillarni ajratib oladi."""
+    hidden_urls: list[tuple[int, str]] = []
+    mention_user_ids: list[tuple[int, int]] = []
+    for entity in message.entities or ():
+        if isinstance(entity, MessageEntityTextUrl) and entity.url:
+            hidden_urls.append((entity.offset, entity.url))
+        elif isinstance(entity, MessageEntityMentionName) and entity.user_id:
+            mention_user_ids.append((entity.offset, entity.user_id))
+
+    return extract_target_profiles(
+        text=message.message or "",
+        ignored_usernames=ignored_usernames,
+        hidden_urls=hidden_urls,
+        mention_user_ids=mention_user_ids,
+    )
+
+
 def _short_preview(text: str, limit: int = 80) -> str:
     one_line = " ".join((text or "").split())
     if len(one_line) <= limit:
         return one_line
     return one_line[: limit - 3] + "..."
+
+
+async def resolve_target_user(
+    client: TelegramClient,
+    candidates: list[TargetProfile],
+    peer_cache: Dict[Tuple[str, str], Tuple[str, object, Optional[str]]],
+    ignored_usernames: frozenset[str],
+) -> Optional[Tuple[str, object, Optional[str]]]:
+    """Nomzodlardan birinchi haqiqiy odam (User, bot emas) profilini keshlab qaytaradi."""
+    for candidate in candidates:
+        key = (candidate.kind, str(candidate.value).lower())
+        cached = peer_cache.get(key)
+        if cached is not None:
+            return cached
+
+        try:
+            entity = await client.get_entity(candidate.value)
+        except (UsernameInvalidError, UsernameNotOccupiedError, ValueError):
+            continue
+        except RPCError as exc:
+            _log(f"[OGOHLANTIRISH] {candidate.label()} profilini tekshirib bo'lmadi: {exc}")
+            continue
+
+        if not isinstance(entity, User) or entity.bot:
+            continue
+
+        resolved_username = (entity.username or "").lower() or None
+        if resolved_username and resolved_username in ignored_usernames:
+            continue
+
+        peer = await client.get_input_entity(entity)
+        label = f"@{entity.username}" if entity.username else f"{entity.first_name or 'Profil'} (id:{entity.id})"
+        info = (label, peer, resolved_username)
+        peer_cache[key] = info
+        return info
+
+    return None
+
+
+async def _run_termux_cmd(*args: str) -> None:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except (OSError, asyncio.TimeoutError):
+        pass
+
+
+async def _alert_user(
+    has_vibrate: bool,
+    has_notify: bool,
+    channel_username: str,
+    msg_id: int,
+    target_label: str,
+    sound_alert: bool,
+) -> None:
+    if sound_alert:
+        print("\a", end="", flush=True)
+    post_url = f"https://t.me/{channel_username}/{msg_id}"
+    tasks = []
+    if has_vibrate:
+        tasks.append(_run_termux_cmd("termux-vibrate", "-d", "400"))
+    if has_notify:
+        tasks.append(
+            _run_termux_cmd(
+                "termux-notification",
+                "--id",
+                f"onepc_{msg_id}",
+                "--title",
+                f"Forward qilindi -> {target_label}",
+                "--content",
+                "Skrinshot olib darhol yuboring! (ochish uchun bosing)",
+                "--priority",
+                "high",
+                "--vibrate",
+                "200,100,200",
+                "--action",
+                f"termux-open-url {post_url}",
+            )
+        )
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def check_last_messages(
@@ -204,43 +338,49 @@ async def check_last_messages(
     config: AppConfig,
     count: int,
 ) -> None:
-    """Oxirgi N ta postni tekshiradi, adminga HECH NARSA yubormaydi."""
+    """Oxirgi N ta postni tekshiradi, hech kimga HECH NARSA yubormaydi."""
     _log(f"@{config.channel_username} kanalidagi oxirgi {count} ta post tekshirilmoqda (DRY CHECK)...")
     messages = await client.get_messages(channel_entity, limit=count)
     matched_count = 0
     for msg in reversed(messages):
-        text = msg.raw_text or ""
+        if not isinstance(msg, Message):
+            continue
+        text = msg.message or ""
         photo = has_image_media(msg)
         result = evaluate_post(text, photo, config.filter_config)
-        tag = "MOS KELDI" if result.matched else "O'TKAZILDI"
-        if result.matched:
+        targets = extract_targets_from_message(msg, config.ignored_usernames)
+        target_str = ", ".join(t.label() for t in targets) if targets else "TOPILMADI"
+        is_ready = result.matched and bool(targets)
+        if is_ready:
             matched_count += 1
+        tag = "MOS KELDI" if is_ready else "O'TKAZILDI"
+        reason = result.reason if (not result.matched or targets) else "maqsad profil topilmadi"
         date_str = msg.date.strftime("%Y-%m-%d %H:%M") if msg.date else "?"
         _log(
-            f"[{tag}] id={msg.id} | {date_str} | rasm={photo} | "
-            f"sabab={result.reason} | matn=\"{_short_preview(text)}\""
+            f"[{tag}] id={msg.id} | {date_str} | rasm={photo} | profil={target_str} | "
+            f"sabab={reason} | matn=\"{_short_preview(text)}\""
         )
-    _log(f"Yakunlandi: {len(messages)} tadan {matched_count} ta post filtrga mos keldi.")
+    _log(f"Yakunlandi: {len(messages)} tadan {matched_count} ta post forwardga tayyor.")
 
 
 async def fast_forward(
     client: TelegramClient,
     channel_peer: object,
-    admin_peer: object,
+    target_peer: object,
     message_id: int,
     extra_text: str,
 ) -> None:
-    """Keshlangan InputPeer orqali bitta MTProto RPC so'rov bilan eng tez forward."""
+    """Bitta MTProto RPC so'rov bilan eng tez forward."""
     await client(
         functions.messages.ForwardMessagesRequest(
             from_peer=channel_peer,
             id=[message_id],
-            to_peer=admin_peer,
+            to_peer=target_peer,
             random_id=[random.getrandbits(63)],
         )
     )
     if extra_text:
-        await client.send_message(admin_peer, extra_text)
+        await client.send_message(target_peer, extra_text)
 
 
 def _format_lag(msg_date: datetime | None, received_utc: datetime) -> str:
@@ -275,7 +415,6 @@ async def run_bot(check_last: int | None) -> None:
     me = await client.get_me()
     _log(f"Akkauntga ulandi: {me.first_name} (@{me.username or 'username_yoq'}, id={me.id})")
 
-    # Tezlik uchun kanal va admin peerlarini oldindan keshlab olamiz
     channel_entity = await client.get_entity(config.channel_username)
     channel_peer = await client.get_input_entity(channel_entity)
     channel_id = channel_entity.id
@@ -293,8 +432,8 @@ async def run_bot(check_last: int | None) -> None:
             await client.disconnect()
         return
 
-    admin_entity = await client.get_entity(config.admin_username)
-    admin_peer = await client.get_input_entity(admin_entity)
+    has_vibrate = config.termux_alert and shutil.which("termux-vibrate") is not None
+    has_notify = config.termux_alert and shutil.which("termux-notification") is not None
 
     try:
         import cryptg  # noqa: F401
@@ -302,14 +441,18 @@ async def run_bot(check_last: int | None) -> None:
     except ImportError:
         crypto_mode = "oddiy Python"
 
+    ignored_display = ", ".join(f"@{u}" for u in sorted(config.ignored_usernames))
     _log(
-        f"Tayyor [RAW FAST]! Kanal: @{config.channel_username} (id={channel_id}) -> "
-        f"Admin: @{config.admin_username} | DRY_RUN={config.dry_run} | "
+        f"Tayyor [DYNAMIC FORWARD]! Kanal: @{config.channel_username} (id={channel_id}) -> "
+        f"POST TAGIDAGI PROFIL | Bloklangan: {ignored_display} | DRY_RUN={config.dry_run} | "
+        f"REQUIRE_PRICE={config.filter_config.require_price} | "
         f"MAX_PRICE_UZS={config.filter_config.max_price_uzs or 'cheklovsiz'} | "
-        f"EXTRA_TEXT={'bor' if config.extra_text else 'yoq'} | shifrlash={crypto_mode}"
+        f"EXTRA_TEXT={'bor' if config.extra_text else 'yoq'} | shifrlash={crypto_mode} | "
+        f"termux_signal={'ha' if (has_vibrate or has_notify) else 'yoq'}"
     )
-    _log("Yangi skin postlar kutilmoqda... (to'xtatish uchun Ctrl+C)")
+    _log("Yangi aksiya/skin postlari kutilmoqda... (to'xtatish uchun Ctrl+C)")
 
+    peer_cache: Dict[Tuple[str, str], Tuple[str, object, Optional[str]]] = {}
     in_flight: Set[int] = set()
     in_flight_groups: Set[int] = set()
 
@@ -343,11 +486,34 @@ async def run_bot(check_last: int | None) -> None:
             )
             return
 
+        candidates = extract_targets_from_message(msg, config.ignored_usernames)
+        if not candidates:
+            _log(
+                f"[O'TKAZILDI] id={msg_id} | post tagida profil topilmadi "
+                f"(bloklanganlar chiqarib tashlandi) | matn=\"{_short_preview(text)}\""
+            )
+            return
+
+        resolved = await resolve_target_user(
+            client, candidates, peer_cache, config.ignored_usernames
+        )
+        if resolved is None:
+            cand_str = ", ".join(c.label() for c in candidates)
+            _log(
+                f"[O'TKAZILDI] id={msg_id} | haqiqiy odam profili topilmadi ({cand_str}) | "
+                f"matn=\"{_short_preview(text)}\""
+            )
+            return
+
+        target_label, target_peer, target_username = resolved
+        post_url = f"https://t.me/{config.channel_username}/{msg_id}"
+        profile_hint = f"https://t.me/{target_username}" if target_username else target_label
+
         if config.dry_run:
             state.mark(msg_id, grouped_id)
             _log(
-                f"[DRY_RUN - YUBORILMADI] id={msg_id} | {result.reason}"
-                f"{_format_lag(msg.date, received_utc)} | matn=\"{_short_preview(text)}\""
+                f"[DRY_RUN - YUBORILMADI] id={msg_id} -> {target_label} | {result.reason}"
+                f"{_format_lag(msg.date, received_utc)} | post={post_url} | profil={profile_hint}"
             )
             return
 
@@ -355,25 +521,36 @@ async def run_bot(check_last: int | None) -> None:
         if grouped_id is not None:
             in_flight_groups.add(grouped_id)
         try:
-            await fast_forward(client, channel_peer, admin_peer, msg_id, config.extra_text)
+            await fast_forward(client, channel_peer, target_peer, msg_id, config.extra_text)
             elapsed_ms = (time.perf_counter() - t0) * 1000
+            asyncio.create_task(
+                _alert_user(
+                    has_vibrate=has_vibrate,
+                    has_notify=has_notify,
+                    channel_username=config.channel_username,
+                    msg_id=msg_id,
+                    target_label=target_label,
+                    sound_alert=config.sound_alert,
+                )
+            )
             _log(
-                f"[FORWARD QILINDI] id={msg_id} | forward={elapsed_ms:.1f} ms"
-                f"{_format_lag(msg.date, received_utc)} | {result.reason} | "
-                f"matn=\"{_short_preview(text)}\""
+                f"[FORWARD QILINDI] id={msg_id} -> {target_label} | forward={elapsed_ms:.1f} ms"
+                f"{_format_lag(msg.date, received_utc)} | {result.reason}\n"
+                f"    SKRINSHOT UCHUN POST: {post_url}\n"
+                f"    PROFIL: {profile_hint}"
             )
             state.mark(msg_id, grouped_id)
         except FloodWaitError as exc:
-            _log(f"[FLOOD WAIT] id={msg_id} | Telegram {exc.seconds} soniya kutishni so'radi.")
+            _log(f"[FLOOD WAIT] id={msg_id} -> {target_label} | Telegram {exc.seconds} s kutishni so'radi.")
             await asyncio.sleep(exc.seconds)
             try:
-                await fast_forward(client, channel_peer, admin_peer, msg_id, config.extra_text)
+                await fast_forward(client, channel_peer, target_peer, msg_id, config.extra_text)
                 state.mark(msg_id, grouped_id)
-                _log(f"[FORWARD QILINDI - RETRY] id={msg_id} | {result.reason}")
+                _log(f"[FORWARD QILINDI - RETRY] id={msg_id} -> {target_label} | post={post_url}")
             except RPCError as retry_exc:
                 _log(f"[XATO] id={msg_id} qayta urinishda xato: {retry_exc}")
         except RPCError as exc:
-            _log(f"[XATO] id={msg_id} forward qilib bo'lmadi: {exc}")
+            _log(f"[XATO] id={msg_id} -> {target_label} forward qilib bo'lmadi: {exc}")
         finally:
             in_flight.discard(msg_id)
             if grouped_id is not None:
@@ -387,14 +564,14 @@ async def run_bot(check_last: int | None) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="OnePcStore skin postlarini @onestore_admin ga tezkor forward qiluvchi userbot."
+        description="OnePcStore aksiya postlarini post tagidagi profilga tezkor forward qiluvchi userbot."
     )
     parser.add_argument(
         "--check-last",
         type=int,
         metavar="N",
         default=None,
-        help="Oxirgi N ta postni filtrdan o'tkazib ko'rsatadi (adminga hech narsa yubormaydi).",
+        help="Oxirgi N ta postni filtrdan va profil qidiruvidan o'tkazib ko'rsatadi (hech kimga yubormaydi).",
     )
     args = parser.parse_args()
 
