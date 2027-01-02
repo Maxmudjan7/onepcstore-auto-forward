@@ -43,11 +43,13 @@ class AppConfig:
     api_hash: str
     session_name: str
     channel_username: str
+    target_username: str
     ignored_usernames: frozenset[str]
     extra_text: str
     dry_run: bool
     sound_alert: bool
     termux_alert: bool
+    auto_open_post: bool
     filter_config: FilterConfig
 
 
@@ -91,6 +93,9 @@ def load_config() -> AppConfig:
 
     channel_username = _clean_username(os.getenv("CHANNEL_USERNAME", "OnePcStore"))
     admin_username = _clean_username(os.getenv("ADMIN_USERNAME", "onestore_admin"))
+    # Bo'sh qoldirilsa (TARGET_USERNAME=), post tagidan dinamik qidiradi
+    raw_target = os.getenv("TARGET_USERNAME")
+    target_username = _clean_username("onestore_win" if raw_target is None else raw_target)
     session_name = os.getenv("SESSION_NAME", "onepcstore_session").strip() or "onepcstore_session"
 
     raw_ignored = os.getenv("IGNORED_USERNAMES", "onepcstore,onestore_admin")
@@ -101,6 +106,8 @@ def load_config() -> AppConfig:
     if admin_username:
         ignored_set.add(admin_username)
     ignored_set.discard("")
+    if target_username in ignored_set:
+        raise ValueError(f"TARGET_USERNAME (@{target_username}) bloklangan ro'yxatda turibdi.")
 
     raw_max_price = (
         os.getenv("MAX_PRICE_UZS", "0")
@@ -130,11 +137,13 @@ def load_config() -> AppConfig:
         api_hash=api_hash,
         session_name=str(BASE_DIR / session_name),
         channel_username=channel_username,
+        target_username=target_username,
         ignored_usernames=frozenset(ignored_set),
         extra_text=os.getenv("EXTRA_TEXT", "").strip(),
         dry_run=_parse_bool(os.getenv("DRY_RUN"), False),
         sound_alert=_parse_bool(os.getenv("SOUND_ALERT"), True),
         termux_alert=_parse_bool(os.getenv("TERMUX_ALERT"), True),
+        auto_open_post=_parse_bool(os.getenv("AUTO_OPEN_POST"), True),
         filter_config=filter_config,
     )
 
@@ -299,6 +308,7 @@ async def _run_termux_cmd(*args: str) -> None:
 async def _alert_user(
     has_vibrate: bool,
     has_notify: bool,
+    has_open_url: bool,
     channel_username: str,
     msg_id: int,
     target_label: str,
@@ -306,10 +316,13 @@ async def _alert_user(
 ) -> None:
     if sound_alert:
         print("\a", end="", flush=True)
-    post_url = f"https://t.me/{channel_username}/{msg_id}"
+    # tg:// deep link to'g'ridan-to'g'ri Telegram ilovasini brauzersiz ochadi
+    tg_post_url = f"tg://resolve?domain={channel_username}&post={msg_id}"
     tasks = []
+    if has_open_url:
+        tasks.append(_run_termux_cmd("termux-open-url", tg_post_url))
     if has_vibrate:
-        tasks.append(_run_termux_cmd("termux-vibrate", "-d", "400"))
+        tasks.append(_run_termux_cmd("termux-vibrate", "-d", "300"))
     if has_notify:
         tasks.append(
             _run_termux_cmd(
@@ -317,7 +330,7 @@ async def _alert_user(
                 "--id",
                 f"onepc_{msg_id}",
                 "--title",
-                f"Forward qilindi -> {target_label}",
+                f"OnePcStore SKRIN -> {target_label}",
                 "--content",
                 "Skrinshot olib darhol yuboring! (ochish uchun bosing)",
                 "--priority",
@@ -325,7 +338,7 @@ async def _alert_user(
                 "--vibrate",
                 "200,100,200",
                 "--action",
-                f"termux-open-url {post_url}",
+                f"termux-open-url {tg_post_url}",
             )
         )
     if tasks:
@@ -348,13 +361,18 @@ async def check_last_messages(
         text = msg.message or ""
         photo = has_image_media(msg)
         result = evaluate_post(text, photo, config.filter_config)
-        targets = extract_targets_from_message(msg, config.ignored_usernames)
-        target_str = ", ".join(t.label() for t in targets) if targets else "TOPILMADI"
-        is_ready = result.matched and bool(targets)
+        if config.target_username:
+            target_str = f"@{config.target_username} (belgilangan)"
+            has_target = True
+        else:
+            targets = extract_targets_from_message(msg, config.ignored_usernames)
+            target_str = ", ".join(t.label() for t in targets) if targets else "TOPILMADI"
+            has_target = bool(targets)
+        is_ready = result.matched and has_target
         if is_ready:
             matched_count += 1
         tag = "MOS KELDI" if is_ready else "O'TKAZILDI"
-        reason = result.reason if (not result.matched or targets) else "maqsad profil topilmadi"
+        reason = result.reason if (not result.matched or has_target) else "maqsad profil topilmadi"
         date_str = msg.date.strftime("%Y-%m-%d %H:%M") if msg.date else "?"
         _log(
             f"[{tag}] id={msg.id} | {date_str} | rasm={photo} | profil={target_str} | "
@@ -432,8 +450,26 @@ async def run_bot(check_last: int | None) -> None:
             await client.disconnect()
         return
 
+    pinned_target: Optional[Tuple[str, object, Optional[str]]] = None
+    if config.target_username:
+        target_entity = await client.get_entity(config.target_username)
+        if not isinstance(target_entity, User) or target_entity.bot:
+            raise ValueError(f"TARGET_USERNAME (@{config.target_username}) oddiy odam profili (User) emas.")
+        target_peer_cached = await client.get_input_entity(target_entity)
+        target_label_cached = (
+            f"@{target_entity.username}"
+            if target_entity.username
+            else f"{target_entity.first_name or 'Profil'} (id:{target_entity.id})"
+        )
+        pinned_target = (
+            target_label_cached,
+            target_peer_cached,
+            (target_entity.username or "").lower() or None,
+        )
+
     has_vibrate = config.termux_alert and shutil.which("termux-vibrate") is not None
     has_notify = config.termux_alert and shutil.which("termux-notification") is not None
+    has_open_url = config.auto_open_post and shutil.which("termux-open-url") is not None
 
     try:
         import cryptg  # noqa: F401
@@ -442,12 +478,14 @@ async def run_bot(check_last: int | None) -> None:
         crypto_mode = "oddiy Python"
 
     ignored_display = ", ".join(f"@{u}" for u in sorted(config.ignored_usernames))
+    mode_display = f"@{config.target_username} (KESH)" if pinned_target else "POST TAGIDAGI PROFIL (DINAMIK)"
     _log(
-        f"Tayyor [DYNAMIC FORWARD]! Kanal: @{config.channel_username} (id={channel_id}) -> "
-        f"POST TAGIDAGI PROFIL | Bloklangan: {ignored_display} | DRY_RUN={config.dry_run} | "
+        f"Tayyor [RAW FAST]! Kanal: @{config.channel_username} (id={channel_id}) -> "
+        f"{mode_display} | Bloklangan: {ignored_display} | DRY_RUN={config.dry_run} | "
         f"REQUIRE_PRICE={config.filter_config.require_price} | "
         f"MAX_PRICE_UZS={config.filter_config.max_price_uzs or 'cheklovsiz'} | "
-        f"EXTRA_TEXT={'bor' if config.extra_text else 'yoq'} | shifrlash={crypto_mode} | "
+        f"AUTO_OPEN={'ha' if has_open_url else 'yoq'} | "
+        f"shifrlash={crypto_mode} | "
         f"termux_signal={'ha' if (has_vibrate or has_notify) else 'yoq'}"
     )
     _log("Yangi aksiya/skin postlari kutilmoqda... (to'xtatish uchun Ctrl+C)")
@@ -486,24 +524,27 @@ async def run_bot(check_last: int | None) -> None:
             )
             return
 
-        candidates = extract_targets_from_message(msg, config.ignored_usernames)
-        if not candidates:
-            _log(
-                f"[O'TKAZILDI] id={msg_id} | post tagida profil topilmadi "
-                f"(bloklanganlar chiqarib tashlandi) | matn=\"{_short_preview(text)}\""
-            )
-            return
+        if pinned_target is not None:
+            resolved = pinned_target
+        else:
+            candidates = extract_targets_from_message(msg, config.ignored_usernames)
+            if not candidates:
+                _log(
+                    f"[O'TKAZILDI] id={msg_id} | post tagida profil topilmadi "
+                    f"(bloklanganlar chiqarib tashlandi) | matn=\"{_short_preview(text)}\""
+                )
+                return
 
-        resolved = await resolve_target_user(
-            client, candidates, peer_cache, config.ignored_usernames
-        )
-        if resolved is None:
-            cand_str = ", ".join(c.label() for c in candidates)
-            _log(
-                f"[O'TKAZILDI] id={msg_id} | haqiqiy odam profili topilmadi ({cand_str}) | "
-                f"matn=\"{_short_preview(text)}\""
+            resolved = await resolve_target_user(
+                client, candidates, peer_cache, config.ignored_usernames
             )
-            return
+            if resolved is None:
+                cand_str = ", ".join(c.label() for c in candidates)
+                _log(
+                    f"[O'TKAZILDI] id={msg_id} | haqiqiy odam profili topilmadi ({cand_str}) | "
+                    f"matn=\"{_short_preview(text)}\""
+                )
+                return
 
         target_label, target_peer, target_username = resolved
         post_url = f"https://t.me/{config.channel_username}/{msg_id}"
@@ -527,6 +568,7 @@ async def run_bot(check_last: int | None) -> None:
                 _alert_user(
                     has_vibrate=has_vibrate,
                     has_notify=has_notify,
+                    has_open_url=has_open_url,
                     channel_username=config.channel_username,
                     msg_id=msg_id,
                     target_label=target_label,
