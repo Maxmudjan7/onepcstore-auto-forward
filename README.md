@@ -1,50 +1,63 @@
-# OnePcStore Dynamic Auto-Forward Userbot
+# OnePcStore Auto-Forward Userbot (`Termux` + `PC Real Skrinshot`)
 
-`https://t.me/OnePcStore` kanalida yangi aksiya/skin posti chiqishi bilan **post tagida yozilgan profilni** avtomatik aniqlab, o'sha profilga millisekundlar ichida **forward** qiluvchi tezkor Telegram userbot (Python + Telethon).
+`https://t.me/OnePcStore` kanalida yangi aksiya/skin posti chiqishi bilan uni **`@onestore_win`** *(yoki post tagidagi profil)* ga millisekundlar ichida **forward** qiluvchi tezkor Telegram userbot (Python + Telethon).
 
-> **Muhim:** `@onestore_admin` va `@OnePcStore` akkauntlariga **hech qachon** yubormaydi! Faqat post tagida ko'rsatilgan yangi shaxsiy (`User`, bot bo'lmagan) profilga forward qiladi. Skrinshotni esa o'zingiz darhol olib yuborishingiz uchun post va profil linklarini chiqarib, signal/bildirishnoma beradi.
+- **Telefonda (`bot.py`):** Postni forward qiladi va `tg://resolve?...` orqali darhol Telegram'da ochib beradi (siz 1 ta skrinshot olasiz).
+- **Kompyuterda (`desktop_bot.py`):** Postni forward qiladi **va** Telegram Desktop oynasining **haqiqiy ekran skrinshotini** (real soat/taskbar bilan) avtomatik olib yuboradi!
 
-## Qanday ishlaydi?
+---
 
-- `events.Raw(UpdateNewChannelMessage)` orqali eng past kechikish bilan ishlaydi.
-- Har bir mos post ichidan maqsad profilni avtomatik qidiradi:
-  1. Matnda `Profil:`, `Lichka:`, `Murojaat:`, `Yozing:` kabi qatorlardagi `@username` yoki `t.me/username` (eng pastdagisi birinchi)
-  2. Matndagi boshqa `@username` / `t.me/username`
-  3. Inline user ID mention (`MessageEntityMentionName` / `tg://user?id=...`)
-  4. Yashirin link (`MessageEntityTextUrl`, bot bo'lmagan)
-- `@OnePcStore` va `@onestore_admin` (`IGNORED_USERNAMES`) ni doim chiqarib tashlaydi va faqat haqiqiy odam (`User`, bot emas) profiliga yuboradi.
-- Forward qilingan zahoti Termux'da:
-  - `SKRINSHOT UCHUN POST: https://t.me/OnePcStore/<id>` va `PROFIL: https://t.me/<username>` linklarini chiqaradi
-  - `Termux:API` o'rnatilgan bo'lsa, vibratsiya va bosiladigan bildirishnoma yuboradi
+## Kompyuterda ishga tushirish (Windows — tavsiya!)
 
-## O'rnatish (Termux)
+1. **Python** o'rnating (agar yo'q bo'lsa): https://www.python.org/downloads/ (*"Add Python to PATH"* ni belgilang).
+2. **Telegram Desktop** ilovasini ochib, `@OnePcStore` kanalini **katta (maximized)** qilib qo'ying.
+3. Loyihani yuklab oling:
+   ```cmd
+   git clone https://github.com/Maxmudjan7/onepcstore-auto-forward.git
+   cd onepcstore-auto-forward
+   ```
+   *(Yoki `start_pc.bat` ni ikki marta bosing — hammasini o'zi o'rnatadi!)*
+4. `.env` faylida `API_ID`, `API_HASH` ni kiriting va **alohida sessiya** qiling:
+   ```env
+   SESSION_NAME=onepcstore_pc
+   TARGET_USERNAME=onestore_win
+   ```
+5. Avval **xavfsiz test skrinshot** olib ko'ring (hech kimga yubormaydi):
+   ```cmd
+   python desktop_bot.py --test-screenshot
+   ```
+   Ochilgan `test_screenshot.jpg` da **Telegram (`@OnePcStore`) va ekran soati** ko'ringanini tekshiring.
+6. Ishga tushiring:
+   ```cmd
+   python desktop_bot.py
+   ```
+   *(Termux'dagi botni bir vaqtda aynan bir xil `.session` bilan ishlatmang — PC da `SESSION_NAME=onepcstore_pc` bo'lishi kerak!)*
+
+> **Pro maslahat (Windows 11):** *Sozlamalar → Time & language → Date & time* bo'limidan soatda **soniyalarni** yoqib qo'ysangiz, skrinshotda sekundigacha ko'rinadi!
+
+---
+
+## Telefonda ishga tushirish (Android Termux)
 
 ```bash
 pkg install -y python python-pip git && ([ -d onepcstore-auto-forward ] || git clone https://github.com/Maxmudjan7/onepcstore-auto-forward.git) && bash onepcstore-auto-forward/setup_termux.sh
 ```
 
-## Mavjud botni yangilash (Termux)
+Mavjud Termux botni yangilash:
 
 ```bash
 cd ~/onepcstore-auto-forward && git pull && termux-wake-lock && python bot.py
 ```
 
-*(Mavjud `.env`, `*.session` va `state.json` fayllaringiz saqlanib qoladi.)*
+---
 
-## Xavfsiz tekshiruv (hech kimga yubormaydi)
+## Muhim `.env` sozlamalari
 
-```bash
-python bot.py --check-last 10
-```
-
-## Foydali `.env` sozlamalari
-
+- `TARGET_USERNAME=onestore_win` — keshlangan profil (bo'sh qoldirilsa, post tagidan dinamik qidiradi)
 - `IGNORED_USERNAMES=onepcstore,onestore_admin` — hech qachon yuborilmaydigan akkauntlar
-- `REQUIRE_PRICE=true` — agar aksiya postida `Narx:` yozilmasa, `false` qiling
-- `MAX_PRICE_UZS=0` — maksimal narx (`0` = cheklovsiz)
-- `EXTRA_TEXT=` — forward ketidan qo'shimcha so'z (bo'sh = yubormaydi)
-- `SOUND_ALERT=true` / `TERMUX_ALERT=true` — skrinshot olish uchun eslatma signal
-- `DRY_RUN=false` — `true` qilsangiz, hech kimga yubormaydi
+- `REQUIRE_PRICE=true` — agar aksiya postida `Narx:` bo'lmasa `false` qiling
+- `SCREENSHOT_DELAY_MS=450` — PC da Telegram Desktop rasmni chizishi uchun kutish (`ms`)
+- `AUTO_OPEN_POST=true` — Termux'da forward'dan keyin postni avtomatik Telegram'da ochish
 
 ## Unit testlar
 
