@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import io
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Dict, Optional, Set, Tuple
@@ -73,14 +74,18 @@ def load_desktop_config() -> DesktopConfig:
     )
 
 
+_IME_TITLE_RE = re.compile(r"\bime\b", re.IGNORECASE)
+
+
 def focus_telegram_window() -> bool:
-    """Windows'da Telegram Desktop oynasini oldinga olib chiqadi (qo'shimcha kutubxonasiz)."""
+    """Windows'da Telegram / iMe oynasini oldinga olib chiqadi (qo'shimcha kutubxonasiz)."""
     if sys.platform != "win32":
         return False
     try:
         import ctypes
         from ctypes import wintypes
 
+        hint = os.getenv("WINDOW_TITLE_HINT", "").strip().lower()
         user32 = ctypes.windll.user32
         SW_RESTORE = 9
         found: list[int] = []
@@ -95,7 +100,14 @@ def focus_telegram_window() -> bool:
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value.lower()
-            if "telegram" in title or "one store" in title or "onepcstore" in title:
+            if (
+                (hint and hint in title)
+                or "telegram" in title
+                or "one store" in title
+                or "onepcstore" in title
+                or "ayugram" in title
+                or bool(_IME_TITLE_RE.search(title))
+            ):
                 found.append(hwnd)
                 return False
             return True
